@@ -1,0 +1,3 @@
+test/AArch64/Output
+__pycache__/
+*.py[cod]
