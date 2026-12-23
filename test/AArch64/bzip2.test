@@ -1,0 +1,14 @@
+# Check that llvm-bolt can process bzip2 binary for aarch64.
+REQUIRES: release-artifacts
+
+RUN: %PYTHON3% %release-prepare-helper% \
+RUN:   --release-root %release-artifacts-root% \
+RUN:   --artifact-id bzip2-1.0.8_aarch64-linux-gnu_clang-18_pic-pie-g-lld-emit-relocs \
+RUN:   --output-dir %t.release > %t.binary-path && \
+RUN: llvm-bolt %t.release/bin/bzip2 -o %t 2>&1 | FileCheck %s --implicit-check-not=BOLT-ERROR
+
+# Check that llvm-bolt can process bzip2 binary for aarch64 with relocations enabled.
+CHECK: BOLT-INFO: Target architecture: aarch64
+CHECK: BOLT-INFO: enabling relocation mode
+CHECK: BOLT-INFO: {{Starting stub-insertion pass|starting clustered relaxation pass}}
+CHECK: BOLT-INFO: {{Inserted [0-9]+ stubs|relaxed [0-9]+ (calls|unconditional branches)}}

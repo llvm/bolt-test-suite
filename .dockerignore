@@ -1,0 +1,15 @@
+# Git metadata can contain checkout credentials.
+.git
+.git/**
+
+# Local agent/editor metadata.
+.agents
+.codex
+
+# Generated Python files.
+__pycache__
+**/__pycache__
+*.py[cod]
+
+# Generated test output.
+test/AArch64/Output

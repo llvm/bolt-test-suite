@@ -1,0 +1,133 @@
+name: Build LLVM/BOLT and test published releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipe:
+        description: "Recipe manifest path, or 'all' for every recipe"
+        required: true
+        default: "all"
+
+permissions:
+  contents: read
+
+jobs:
+  test-published-releases:
+    name: Build LLVM/BOLT and test published releases
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: bolt-test-suite
+          persist-credentials: false
+
+      - name: Check out LLVM
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: llvm/llvm-project
+          path: llvm-project
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zstd
+
+      - name: Validate required tools
+        run: |
+          python3 --version
+          gh --version
+          cmake --version
+          ninja --version
+          tar --version
+          zstd --version
+
+      - name: Select release recipes
+        env:
+          REQUESTED_RECIPE: ${{ inputs.recipe }}
+        run: |
+          if [ "$REQUESTED_RECIPE" = "all" ]; then
+            find bolt-test-suite/test -path '*/Recipes/*.recipe.json' -type f \
+              | sed 's#^bolt-test-suite/##' \
+              | sort > "$RUNNER_TEMP/selected-release-recipes.txt"
+            : > "$RUNNER_TEMP/selected-lit-filter.txt"
+          else
+            if [ ! -f "bolt-test-suite/$REQUESTED_RECIPE" ]; then
+              echo "recipe does not exist: $REQUESTED_RECIPE" >&2
+              exit 1
+            fi
+            printf '%s\n' "$REQUESTED_RECIPE" > "$RUNNER_TEMP/selected-release-recipes.txt"
+            python3 - "bolt-test-suite" "$RUNNER_TEMP/selected-release-recipes.txt" "$RUNNER_TEMP/selected-lit-filter.txt" <<'PY_FILTER'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          repo_root = Path(sys.argv[1])
+          recipe_list = Path(sys.argv[2])
+          output = Path(sys.argv[3])
+          tests = []
+          for line in recipe_list.read_text(encoding="utf-8").splitlines():
+              recipe = line.strip()
+              if not recipe:
+                  continue
+              manifest = json.loads((repo_root / recipe).read_text(encoding="utf-8"))
+              test_path = Path(manifest["test"])
+              if test_path.parts and test_path.parts[0] == "test":
+                  test_path = Path(*test_path.parts[1:])
+              tests.append(re.escape(test_path.as_posix()))
+          output.write_text("|".join(sorted(set(tests))), encoding="utf-8")
+          PY_FILTER
+          fi
+
+          echo "Selected recipes:"
+          cat "$RUNNER_TEMP/selected-release-recipes.txt"
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t recipes < "$RUNNER_TEMP/selected-release-recipes.txt"
+          python3 bolt-test-suite/scripts/download-release-artifacts.py \
+            --repo "${{ github.repository }}" \
+            --release-root "$RUNNER_TEMP/bolt-test-suite-release-root" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Verify downloaded release assets
+        run: |
+          mapfile -t recipes < "$RUNNER_TEMP/selected-release-recipes.txt"
+          python3 bolt-test-suite/scripts/verify-release-artifacts.py \
+            --release-root "$RUNNER_TEMP/bolt-test-suite-release-root" \
+            --output-root "$RUNNER_TEMP/bolt-test-suite-release-cache" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Configure LLVM
+        run: |
+          cmake_args=(
+            -G Ninja
+            -S llvm-project/llvm
+            -B "$RUNNER_TEMP/llvm-build"
+            -DCMAKE_BUILD_TYPE=Release
+            -DLLVM_TARGETS_TO_BUILD="AArch64"
+            -DLLVM_ENABLE_PROJECTS="bolt"
+            -DLLVM_EXTERNAL_PROJECTS="bolt-test-suite"
+            -DLLVM_EXTERNAL_BOLT_TEST_SUITE_SOURCE_DIR="$GITHUB_WORKSPACE/bolt-test-suite"
+          )
+          if [ -s "$RUNNER_TEMP/selected-lit-filter.txt" ]; then
+            cmake_args+=("-DLLVM_LIT_ARGS=--filter=$(cat "$RUNNER_TEMP/selected-lit-filter.txt")")
+          fi
+          cmake "${cmake_args[@]}"
+
+      - name: Run lit tests
+        env:
+          BOLT_TEST_SUITE_RELEASE_ARTIFACTS_ROOT: ${{ runner.temp }}/bolt-test-suite-release-root
+        run: cmake --build "$RUNNER_TEMP/llvm-build" --target check-bolt-test-suite

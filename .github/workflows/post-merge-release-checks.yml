@@ -1,0 +1,465 @@
+name: Post-merge release checks
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  select-recipes:
+    name: Select affected release recipes
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    outputs:
+      release_count: ${{ steps.outputs.outputs.release_count }}
+      test_count: ${{ steps.outputs.outputs.test_count }}
+      release_recipes: ${{ steps.outputs.outputs.release_recipes }}
+      test_recipes: ${{ steps.outputs.outputs.test_recipes }}
+      added_release_recipes: ${{ steps.outputs.outputs.added_release_recipes }}
+      release_preflight_report: ${{ steps.outputs.outputs.release_preflight_report }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select changed recipes
+        run: |
+          python3 scripts/select-changed-release-recipes.py \
+            --base "${{ github.event.before }}" \
+            --head "${{ github.sha }}" \
+            --release-output "$RUNNER_TEMP/release-recipes.txt" \
+            --test-output "$RUNNER_TEMP/test-recipes.txt"
+
+      - name: Check selected release availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/check-release-artifacts.py \
+            --repo "${{ github.repository }}" \
+            --recipes-file "$RUNNER_TEMP/test-recipes.txt" \
+            --build-recipes-file "$RUNNER_TEMP/release-recipes.txt" \
+            --allow-buildable-missing \
+            --build-output "$RUNNER_TEMP/added-release-recipes.txt" \
+            --report-output "$RUNNER_TEMP/release-preflight-report.txt"
+
+          sort -u \
+            "$RUNNER_TEMP/release-recipes.txt" \
+            "$RUNNER_TEMP/added-release-recipes.txt" \
+            > "$RUNNER_TEMP/resolved-release-recipes.txt"
+          mv "$RUNNER_TEMP/resolved-release-recipes.txt" "$RUNNER_TEMP/release-recipes.txt"
+
+      - name: Publish selector outputs
+        id: outputs
+        run: |
+          release_count="$(python3 -c 'import sys; print(sum(1 for line in open(sys.argv[1]) if line.strip()))' "$RUNNER_TEMP/release-recipes.txt")"
+          test_count="$(python3 -c 'import sys; print(sum(1 for line in open(sys.argv[1]) if line.strip()))' "$RUNNER_TEMP/test-recipes.txt")"
+          {
+            echo "release_count=$release_count"
+            echo "test_count=$test_count"
+            echo "release_recipes<<EOF"
+            cat "$RUNNER_TEMP/release-recipes.txt"
+            echo "EOF"
+            echo "test_recipes<<EOF"
+            cat "$RUNNER_TEMP/test-recipes.txt"
+            echo "EOF"
+            echo "added_release_recipes<<EOF"
+            cat "$RUNNER_TEMP/added-release-recipes.txt"
+            echo "EOF"
+            echo "release_preflight_report<<EOF"
+            cat "$RUNNER_TEMP/release-preflight-report.txt"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build-releases:
+    name: Build changed recipe releases
+    needs: select-recipes
+    if: needs.select-recipes.outputs.release_count != '0'
+    permissions:
+      contents: read
+    runs-on:
+      - self-hosted
+      - bolt-test-suite
+      - binary-artifact-builder
+    env:
+      ARTIFACT_ROOT: /tmp/bolt-test-suite-post-merge-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate builder tools
+        run: |
+          python3 --version
+          docker buildx version
+          tar --version
+          sha256sum --version
+          zstd --version
+
+      - name: Write selected recipes
+        env:
+          RELEASE_RECIPES: ${{ needs.select-recipes.outputs.release_recipes }}
+        run: |
+          printf '%s\n' "$RELEASE_RECIPES" | sed '/^$/d' > "$RUNNER_TEMP/release-recipes.txt"
+          echo "Recipes selected for release:"
+          cat "$RUNNER_TEMP/release-recipes.txt"
+
+      - name: Validate and audit selected recipes
+        run: |
+          mapfile -t recipes < "$RUNNER_TEMP/release-recipes.txt"
+          python3 scripts/validate-release-recipes.py \
+            --artifact-root "$ARTIFACT_ROOT" \
+            --write-derived-dir "$RUNNER_TEMP/derived" \
+            --list \
+            "${recipes[@]}"
+          python3 scripts/audit-release-recipes.py "${recipes[@]}"
+
+      - name: Build and verify release archives
+        run: |
+          shopt -s nullglob
+          derived_files=("$RUNNER_TEMP"/derived/*.json)
+          if [ "${#derived_files[@]}" -eq 0 ]; then
+            echo "no derived release metadata files found" >&2
+            exit 1
+          fi
+
+          for derived_json in "${derived_files[@]}"; do
+            echo "Building release from $derived_json"
+            python3 scripts/package-release-artifact.py --source-commit "${{ github.sha }}" "$derived_json"
+
+            artifact_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact_id"])' "$derived_json")"
+            python3 scripts/prepare-release-artifact.py \
+              --release-root "$ARTIFACT_ROOT" \
+              --artifact-id "$artifact_id" \
+              --output-dir "$ARTIFACT_ROOT/test-cache/$artifact_id"
+          done
+          python3 scripts/package-release-handoff.py --artifact-root "$ARTIFACT_ROOT" --recipes-file "$RUNNER_TEMP/release-recipes.txt" --source-commit "${{ github.sha }}" --output "$RUNNER_TEMP/release-handoff.tar"
+
+      - name: Upload publisher handoff
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: ${{ runner.temp }}/release-handoff.tar
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-releases:
+    name: Publish verified changed recipe releases
+    needs: [select-recipes, build-releases, run-lit-tests]
+    if: github.ref == 'refs/heads/main' && needs.build-releases.result == 'success' && needs.run-lit-tests.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: bolt-test-suite-release-publication
+      cancel-in-progress: false
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Restore expected recipe selection
+        env:
+          RECIPES: ${{ needs.select-recipes.outputs.release_recipes }}
+        run: printf '%s\n' "$RECIPES" | sed '/^$/d' > "$RUNNER_TEMP/release-recipes.txt"
+      - name: Download exact publisher handoff
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.build-releases.outputs.artifact_id }}
+          path: ${{ runner.temp }}
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify publisher handoff
+        run: python3 scripts/verify-release-handoff.py --handoff "$RUNNER_TEMP/release-handoff.tar" --expected-digest "${{ needs.build-releases.outputs.artifact_digest }}" --expected-source-commit "${{ github.sha }}" --recipes-file "$RUNNER_TEMP/release-recipes.txt" --output-dir "$RUNNER_TEMP/verified-handoff"
+      - name: Recheck publication boundary and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "${{ github.ref }}" = "refs/heads/main"
+          python3 scripts/publish-release-artifacts.py --handoff-root "$RUNNER_TEMP/verified-handoff" --mode post-merge --repository "${{ github.repository }}" --ref "${{ github.ref }}"
+
+  run-lit-tests:
+    name: Run release-backed lit tests
+    needs:
+      - select-recipes
+      - build-releases
+    if: always() && needs.select-recipes.result == 'success' && needs.select-recipes.outputs.test_count != '0' && (needs.build-releases.result == 'success' || needs.build-releases.result == 'skipped')
+    runs-on:
+      - self-hosted
+      - bolt-test-suite
+    env:
+      LLVM_SOURCE_DIR: ~/llvm-project/llvm
+      LLVM_BUILD_DIR: ~/release-build
+      RELEASE_ROOT: /tmp/bolt-test-suite-release-root-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve external LLVM build
+        id: llvm
+        run: |
+          llvm_source_dir="${LLVM_SOURCE_DIR/#\~/$HOME}"
+          llvm_build_dir="${LLVM_BUILD_DIR/#\~/$HOME}"
+          llvm_tools_dir="$llvm_build_dir/bin"
+          llvm_lit="$llvm_tools_dir/llvm-lit"
+
+          if [ ! -d "$llvm_source_dir" ]; then
+            echo "LLVM source directory does not exist: $llvm_source_dir" >&2
+            exit 1
+          fi
+          if [ ! -d "$llvm_build_dir" ]; then
+            echo "LLVM build directory does not exist: $llvm_build_dir" >&2
+            exit 1
+          fi
+          if [ ! -x "$llvm_lit" ]; then
+            echo "llvm-lit is not executable: $llvm_lit" >&2
+            exit 1
+          fi
+
+          for tool in FileCheck llvm-bolt; do
+            if [ ! -x "$llvm_tools_dir/$tool" ]; then
+              echo "required LLVM/BOLT tool is not executable: $llvm_tools_dir/$tool" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "source_dir=$llvm_source_dir"
+            echo "build_dir=$llvm_build_dir"
+            echo "tools_dir=$llvm_tools_dir"
+            echo "llvm_lit=$llvm_lit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate required tools
+        run: |
+          python3 --version
+          gh --version
+          tar --version
+          zstd --version
+          "${{ steps.llvm.outputs.llvm_lit }}" --version
+          "${{ steps.llvm.outputs.tools_dir }}/llvm-bolt" --version
+
+      - name: Write selected recipe lists
+        env:
+          RELEASE_RECIPES: ${{ needs.select-recipes.outputs.release_recipes }}
+          TEST_RECIPES: ${{ needs.select-recipes.outputs.test_recipes }}
+        run: |
+          printf '%s\n' "$RELEASE_RECIPES" | sed '/^$/d' | sort -u > "$RUNNER_TEMP/release-recipes.txt"
+          printf '%s\n' "$TEST_RECIPES" | sed '/^$/d' | sort -u > "$RUNNER_TEMP/test-recipes.txt"
+          comm -23 "$RUNNER_TEMP/test-recipes.txt" "$RUNNER_TEMP/release-recipes.txt" > "$RUNNER_TEMP/published-recipes.txt"
+
+      - name: Download candidate handoff
+        if: needs.build-releases.result == 'success'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.build-releases.outputs.artifact_id }}
+          path: ${{ runner.temp }}
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Verify and materialize candidate releases
+        if: needs.build-releases.result == 'success'
+        run: |
+          python3 scripts/verify-release-handoff.py \
+            --handoff "$RUNNER_TEMP/release-handoff.tar" \
+            --expected-digest "${{ needs.build-releases.outputs.artifact_digest }}" \
+            --expected-source-commit "${{ github.sha }}" \
+            --recipes-file "$RUNNER_TEMP/release-recipes.txt" \
+            --output-dir "$RELEASE_ROOT/verified-candidate-handoff" \
+            --release-root "$RELEASE_ROOT"
+
+      - name: Download unchanged published release assets
+        if: needs.build-releases.result == 'skipped' || needs.select-recipes.outputs.test_count != needs.select-recipes.outputs.release_count
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/published-recipes.txt" ]; then
+            echo "No unchanged published recipes need downloading."
+            exit 0
+          fi
+          mapfile -t recipes < "$RUNNER_TEMP/published-recipes.txt"
+          python3 scripts/download-release-artifacts.py \
+            --repo "${{ github.repository }}" \
+            --release-root "$RELEASE_ROOT" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Verify downloaded release assets
+        run: |
+          mapfile -t recipes < "$RUNNER_TEMP/test-recipes.txt"
+          python3 scripts/verify-release-artifacts.py \
+            --release-root "$RELEASE_ROOT" \
+            --output-root "$RUNNER_TEMP/bolt-test-suite-release-cache" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Generate lit site config
+        run: |
+          site_dir="$RUNNER_TEMP/bolt-test-suite-lit"
+          rm -rf "$site_dir"
+          mkdir -p "$site_dir/test" "$site_dir/scripts"
+          cp -a "$GITHUB_WORKSPACE/test/." "$site_dir/test/"
+          cp -a "$GITHUB_WORKSPACE/scripts/." "$site_dir/scripts/"
+
+          cat > "$site_dir/lit.site.cfg.py" <<EOF_SITE
+          import lit.util
+
+          config.test_exec_root = "$site_dir"
+          config.llvm_src_root = "${{ steps.llvm.outputs.source_dir }}"
+          config.llvm_obj_root = "${{ steps.llvm.outputs.build_dir }}"
+          config.llvm_tools_dir = "${{ steps.llvm.outputs.tools_dir }}"
+          config.llvm_libs_dir = "${{ steps.llvm.outputs.build_dir }}/lib"
+          config.llvm_shlib_dir = "${{ steps.llvm.outputs.build_dir }}/lib"
+          config.lit_tools_dir = "${{ steps.llvm.outputs.tools_dir }}"
+          config.llvm_plugin_ext = ".so"
+          config.bolt_test_suite_obj_root = "$site_dir"
+          config.bolt_test_suite_src_root = "$site_dir"
+          config.host_triple = ""
+          config.target_triple = ""
+          config.targets_to_build = "AArch64"
+          config.host_arch = ""
+          config.is_msvc = lit.util.pythonize_bool("0")
+          config.llvm_use_sanitizer = ""
+          config.python3_executable = "$(command -v python3)"
+
+          import lit.llvm
+          lit.llvm.initialize(lit_config, config)
+          lit_config.params["release_artifacts_root"] = "$RELEASE_ROOT"
+          lit_config.load_config(config, "$GITHUB_WORKSPACE/lit.cfg.py")
+          EOF_SITE
+
+          sed -i 's/^          //' "$site_dir/lit.site.cfg.py"
+          cp "$site_dir/lit.site.cfg.py" "$site_dir/test/lit.site.cfg.py"
+          echo "LIT_TEST_ROOT=$site_dir/test" >> "$GITHUB_ENV"
+
+      - name: Run lit tests
+        run: |
+          python3 - "$GITHUB_WORKSPACE" "$LIT_TEST_ROOT" "$RUNNER_TEMP/test-recipes.txt" "$RUNNER_TEMP/lit-tests.txt" <<'PY_TESTS'
+          import json
+          import sys
+          from pathlib import Path
+
+          repo_root = Path(sys.argv[1])
+          lit_test_root = Path(sys.argv[2])
+          recipe_list = Path(sys.argv[3])
+          output = Path(sys.argv[4])
+          test_paths = []
+          for line in recipe_list.read_text(encoding="utf-8").splitlines():
+              recipe = line.strip()
+              if not recipe:
+                  continue
+              manifest = json.loads((repo_root / recipe).read_text(encoding="utf-8"))
+              test_path = Path(manifest["test"])
+              if test_path.parts and test_path.parts[0] == "test":
+                  test_path = Path(*test_path.parts[1:])
+              test_paths.append(lit_test_root / test_path)
+          output.write_text(
+              "".join(f"{path.as_posix()}\n" for path in sorted(set(test_paths))),
+              encoding="utf-8",
+          )
+          PY_TESTS
+          mapfile -t tests < "$RUNNER_TEMP/lit-tests.txt"
+          "${{ steps.llvm.outputs.llvm_lit }}" \
+            "${tests[@]}" \
+            -j4 \
+            -a
+
+  notify-pr:
+    name: Notify merged PR
+    needs:
+      - select-recipes
+      - build-releases
+      - publish-releases
+      - run-lit-tests
+    if: always()
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Comment on merged PR when post-merge checks fail
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECT_RESULT: ${{ needs.select-recipes.result }}
+          BUILD_RESULT: ${{ needs.build-releases.result }}
+          PUBLISH_RESULT: ${{ needs.publish-releases.result }}
+          TEST_RESULT: ${{ needs.run-lit-tests.result }}
+          TEST_COUNT: ${{ needs.select-recipes.outputs.test_count }}
+          RELEASE_RECIPES: ${{ needs.select-recipes.outputs.release_recipes }}
+          TEST_RECIPES: ${{ needs.select-recipes.outputs.test_recipes }}
+          ADDED_RELEASE_RECIPES: ${{ needs.select-recipes.outputs.added_release_recipes }}
+          RELEASE_PREFLIGHT_REPORT: ${{ needs.select-recipes.outputs.release_preflight_report }}
+        run: |
+          pr_number="$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
+            --jq '.[0].number // empty')"
+          if [ -z "$pr_number" ]; then
+            echo "No associated PR found for ${{ github.sha }}"
+            exit 0
+          fi
+
+          if [ "$TEST_COUNT" = "0" ] && [ "$SELECT_RESULT" = "success" ]; then
+            echo "No release-backed recipe or test changes detected."
+            exit 0
+          fi
+
+          if [ "$SELECT_RESULT" = "success" ] && \
+             { { [ "$BUILD_RESULT" = "success" ] && [ "$PUBLISH_RESULT" = "success" ]; } || \
+               { [ "$BUILD_RESULT" = "skipped" ] && [ "$PUBLISH_RESULT" = "skipped" ]; }; } && \
+             { [ "$TEST_RESULT" = "success" ] || [ "$TEST_RESULT" = "skipped" ]; }; then
+            echo "Post-merge release checks passed."
+            exit 0
+          fi
+
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          comment_body="$RUNNER_TEMP/post-merge-checks-comment.md"
+          cat > "$comment_body" <<EOF
+          Post-merge release checks failed for this merged PR.
+
+          Results:
+          - recipe selection: $SELECT_RESULT
+          - build: $BUILD_RESULT
+          - publication: $PUBLISH_RESULT
+          - release-backed lit tests: $TEST_RESULT
+
+          Selected build recipes:
+          $RELEASE_RECIPES
+
+          Selected test recipes:
+          $TEST_RECIPES
+
+          Build recipes added for missing/draft releases:
+          $ADDED_RELEASE_RECIPES
+
+          Release availability preflight:
+          $RELEASE_PREFLIGHT_REPORT
+
+          Workflow run: $run_url
+          EOF
+          sed -i 's/^          //' "$comment_body"
+          comment_payload="$RUNNER_TEMP/post-merge-checks-comment.json"
+          python3 - "$comment_body" "$comment_payload" <<'PY_COMMENT'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as handle:
+              body = handle.read()
+          with open(sys.argv[2], "w", encoding="utf-8") as handle:
+              json.dump({"body": body}, handle)
+          PY_COMMENT
+          sed -i 's/^          //' "$comment_payload"
+          gh api             --method POST             "repos/${{ github.repository }}/issues/$pr_number/comments"             --input "$comment_payload"

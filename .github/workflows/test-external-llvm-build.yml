@@ -1,0 +1,205 @@
+name: Test published releases with external LLVM build
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_source_dir:
+        description: "LLVM source checkout on the self-hosted runner"
+        required: true
+        default: "~/llvm-project/llvm"
+      llvm_build_dir:
+        description: "Existing LLVM build directory on the self-hosted runner"
+        required: true
+        default: "~/release-build"
+      release_root:
+        description: "Temporary release artifact root"
+        required: true
+        default: "/tmp/bolt-test-suite-release-root"
+      recipe:
+        description: "Recipe manifest path, or 'all' for every recipe"
+        required: true
+        default: "all"
+
+permissions:
+  contents: read
+
+jobs:
+  test-published-releases:
+    name: Test published releases with external LLVM/BOLT
+    runs-on:
+      - self-hosted
+      - bolt-test-suite
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve external LLVM build
+        id: llvm
+        env:
+          LLVM_SOURCE_DIR_INPUT: ${{ inputs.llvm_source_dir }}
+          LLVM_BUILD_DIR_INPUT: ${{ inputs.llvm_build_dir }}
+        run: |
+          llvm_source_dir="${LLVM_SOURCE_DIR_INPUT/#\~/$HOME}"
+          llvm_build_dir="${LLVM_BUILD_DIR_INPUT/#\~/$HOME}"
+          llvm_tools_dir="$llvm_build_dir/bin"
+          llvm_lit="$llvm_tools_dir/llvm-lit"
+
+          if [ ! -d "$llvm_source_dir" ]; then
+            echo "LLVM source directory does not exist: $llvm_source_dir" >&2
+            exit 1
+          fi
+          if [ ! -d "$llvm_build_dir" ]; then
+            echo "LLVM build directory does not exist: $llvm_build_dir" >&2
+            exit 1
+          fi
+          if [ ! -x "$llvm_lit" ]; then
+            echo "llvm-lit is not executable: $llvm_lit" >&2
+            exit 1
+          fi
+
+          for tool in FileCheck llvm-bolt; do
+            if [ ! -x "$llvm_tools_dir/$tool" ]; then
+              echo "required LLVM/BOLT tool is not executable: $llvm_tools_dir/$tool" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "source_dir=$llvm_source_dir"
+            echo "build_dir=$llvm_build_dir"
+            echo "tools_dir=$llvm_tools_dir"
+            echo "llvm_lit=$llvm_lit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate required tools
+        run: |
+          python3 --version
+          gh --version
+          tar --version
+          zstd --version
+          "${{ steps.llvm.outputs.llvm_lit }}" --version
+          "${{ steps.llvm.outputs.tools_dir }}/llvm-bolt" --version
+
+      - name: Select release recipes
+        env:
+          REQUESTED_RECIPE: ${{ inputs.recipe }}
+        run: |
+          if [ "$REQUESTED_RECIPE" = "all" ]; then
+            find test -path '*/Recipes/*.recipe.json' -type f | sort > "$RUNNER_TEMP/selected-release-recipes.txt"
+            : > "$RUNNER_TEMP/selected-lit-tests.txt"
+          else
+            if [ ! -f "$REQUESTED_RECIPE" ]; then
+              echo "recipe does not exist: $REQUESTED_RECIPE" >&2
+              exit 1
+            fi
+            printf '%s\n' "$REQUESTED_RECIPE" > "$RUNNER_TEMP/selected-release-recipes.txt"
+            python3 - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/selected-release-recipes.txt" "$RUNNER_TEMP/selected-lit-tests.txt" <<'PY_TESTS'
+          import json
+          import sys
+          from pathlib import Path
+
+          repo_root = Path(sys.argv[1])
+          recipe_list = Path(sys.argv[2])
+          output = Path(sys.argv[3])
+          tests = []
+          for line in recipe_list.read_text(encoding="utf-8").splitlines():
+              recipe = line.strip()
+              if not recipe:
+                  continue
+              manifest = json.loads((repo_root / recipe).read_text(encoding="utf-8"))
+              tests.append(manifest["test"])
+          output.write_text(
+              "".join(f"{path}\n" for path in sorted(set(tests))),
+              encoding="utf-8",
+          )
+          PY_TESTS
+          fi
+
+          echo "Selected recipes:"
+          cat "$RUNNER_TEMP/selected-release-recipes.txt"
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ROOT_INPUT: ${{ inputs.release_root }}
+        run: |
+          release_root="${RELEASE_ROOT_INPUT/#\~/$HOME}"
+          mapfile -t recipes < "$RUNNER_TEMP/selected-release-recipes.txt"
+          python3 scripts/download-release-artifacts.py \
+            --repo "${{ github.repository }}" \
+            --release-root "$release_root" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Verify downloaded release assets
+        env:
+          RELEASE_ROOT_INPUT: ${{ inputs.release_root }}
+        run: |
+          release_root="${RELEASE_ROOT_INPUT/#\~/$HOME}"
+          mapfile -t recipes < "$RUNNER_TEMP/selected-release-recipes.txt"
+          python3 scripts/verify-release-artifacts.py \
+            --release-root "$release_root" \
+            --output-root "$RUNNER_TEMP/bolt-test-suite-release-cache" \
+            --overwrite \
+            "${recipes[@]}"
+
+      - name: Generate lit site config
+        env:
+          RELEASE_ROOT_INPUT: ${{ inputs.release_root }}
+        run: |
+          release_root="${RELEASE_ROOT_INPUT/#\~/$HOME}"
+          site_dir="$RUNNER_TEMP/bolt-test-suite-lit"
+          rm -rf "$site_dir"
+          mkdir -p "$site_dir/test" "$site_dir/scripts"
+          cp -a "$GITHUB_WORKSPACE/test/." "$site_dir/test/"
+          cp -a "$GITHUB_WORKSPACE/scripts/." "$site_dir/scripts/"
+
+          cat > "$site_dir/lit.site.cfg.py" <<EOF_SITE
+          import lit.util
+
+          config.test_exec_root = "$site_dir"
+          config.llvm_src_root = "${{ steps.llvm.outputs.source_dir }}"
+          config.llvm_obj_root = "${{ steps.llvm.outputs.build_dir }}"
+          config.llvm_tools_dir = "${{ steps.llvm.outputs.tools_dir }}"
+          config.llvm_libs_dir = "${{ steps.llvm.outputs.build_dir }}/lib"
+          config.llvm_shlib_dir = "${{ steps.llvm.outputs.build_dir }}/lib"
+          config.lit_tools_dir = "${{ steps.llvm.outputs.tools_dir }}"
+          config.llvm_plugin_ext = ".so"
+          config.bolt_test_suite_obj_root = "$site_dir"
+          config.bolt_test_suite_src_root = "$site_dir"
+          config.host_triple = ""
+          config.target_triple = ""
+          config.targets_to_build = "AArch64"
+          config.host_arch = ""
+          config.is_msvc = lit.util.pythonize_bool("0")
+          config.llvm_use_sanitizer = ""
+          config.python3_executable = "$(command -v python3)"
+
+          import lit.llvm
+          lit.llvm.initialize(lit_config, config)
+          lit_config.params["release_artifacts_root"] = "$release_root"
+          lit_config.load_config(config, "$GITHUB_WORKSPACE/lit.cfg.py")
+          EOF_SITE
+
+          sed -i 's/^          //' "$site_dir/lit.site.cfg.py"
+          cp "$site_dir/lit.site.cfg.py" "$site_dir/test/lit.site.cfg.py"
+          echo "LIT_TEST_ROOT=$site_dir/test" >> "$GITHUB_ENV"
+
+      - name: Run lit tests
+        run: |
+          if [ -s "$RUNNER_TEMP/selected-lit-tests.txt" ]; then
+            mapfile -t selected_tests < "$RUNNER_TEMP/selected-lit-tests.txt"
+            tests=()
+            for test_path in "${selected_tests[@]}"; do
+              tests+=("$LIT_TEST_ROOT/${test_path#test/}")
+            done
+          else
+            tests=("$LIT_TEST_ROOT")
+          fi
+          "${{ steps.llvm.outputs.llvm_lit }}" \
+            "${tests[@]}" \
+            -j4 \
+            -a

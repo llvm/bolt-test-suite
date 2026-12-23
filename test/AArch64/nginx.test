@@ -1,0 +1,14 @@
+# Check that llvm-bolt can process nginx binary for aarch64.
+REQUIRES: release-artifacts
+
+RUN: %PYTHON3% %release-prepare-helper% \
+RUN:   --release-root %release-artifacts-root% \
+RUN:   --artifact-id nginx-1.28.0_aarch64-linux-gnu_clang-18_g-emit-relocs \
+RUN:   --output-dir %t.release > %t.binary-path && \
+RUN: llvm-bolt %t.release/sbin/nginx -o %t 2>&1 | FileCheck %s --implicit-check-not=BOLT-ERROR
+
+# Check that llvm-bolt can process nginx binary for aarch64 with relocations enabled.
+CHECK: BOLT-INFO: Target architecture: aarch64
+CHECK: BOLT-INFO: enabling relocation mode
+CHECK: BOLT-INFO: {{Starting stub-insertion pass|starting clustered relaxation pass}}
+CHECK: BOLT-INFO: {{Inserted [0-9]+ stubs|relaxed [0-9]+ (calls|unconditional branches)}}

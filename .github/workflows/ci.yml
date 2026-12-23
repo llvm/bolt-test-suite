@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate release recipes
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.x"
+
+      - name: Compile Python scripts
+        run: python3 -m py_compile scripts/*.py lit.cfg.py
+
+      - name: Test static recipe audit
+        run: python3 scripts/test-audit-release-recipes.py
+
+      - name: Test release availability preflight
+        run: |
+          python3 scripts/test-check-release-artifacts.py
+          python3 scripts/test-select-changed-release-recipes.py
+
+      - name: Test release handoff and publishing boundaries
+        run: |
+          python3 scripts/test-prepare-release-artifact.py
+          python3 scripts/test-release-handoff.py
+          python3 scripts/test-publish-release-artifacts.py
+          python3 scripts/test-release-workflows.py
+
+      - name: Validate recipes and derive release metadata
+        run: |
+          python3 scripts/validate-release-recipes.py \
+            --write-derived-dir "$RUNNER_TEMP/derived" \
+            --list
+
+      - name: Audit release recipes
+        run: python3 scripts/audit-release-recipes.py
+
+      - name: Dry-run package commands
+        run: |
+          shopt -s nullglob
+          derived_files=("$RUNNER_TEMP"/derived/*.json)
+          if [ "${#derived_files[@]}" -eq 0 ]; then
+            echo "no derived release metadata files found" >&2
+            exit 1
+          fi
+
+          for derived_json in "${derived_files[@]}"; do
+            python3 scripts/package-release-artifact.py --dry-run --source-commit "${{ github.sha }}" "$derived_json"
+          done

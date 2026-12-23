@@ -1,0 +1,19 @@
+{
+  "name": "nginx",
+  "platform": "linux/arm64",
+  "version": "1.28.0",
+  "target_triple": "aarch64-linux-gnu",
+  "compiler": "clang",
+  "compiler_version": "18",
+  "compiler_options": [
+    "-g",
+    "-Wl,--emit-relocs"
+  ],
+  "compiler_options_description": "g-emit-relocs",
+  "recipe": "test/AArch64/Recipes/nginx-aarch64.Dockerfile",
+  "source_url": "https://nginx.org/download/nginx-1.28.0.tar.gz",
+  "source_sha256": "c6b5c6b086c0df9d3ca3ff5e084c1d0ef909e6038279c71c1c3e985f576ff76a",
+  "binary_path": "sbin/nginx",
+  "test": "test/AArch64/nginx.test",
+  "justification": "Provides an AArch64 server executable to catch crashes in BOLT's relocation handling."
+}
